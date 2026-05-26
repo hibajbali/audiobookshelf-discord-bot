@@ -1,0 +1,67 @@
+version: "3.8"
+
+services:
+  audiobook-qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: audiobook-qbittorrent
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Paris
+      - WEBUI_PORT=8080
+    volumes:
+      - ./qbit-config:/config
+      - /volume1/Hiba/audiobooks:/audiobooks
+    ports:
+      - "8085:8080"
+      - "6882:6881"
+      - "6882:6881/udp"
+    restart: unless-stopped
+
+  audiobook-backend:
+    # Fork avec JSON API (/api/search + /api/download)
+    # Alternative si le build GitHub pose problème :
+    #   cloner https://github.com/ekwoodrich/audiobookbay-automated-api
+    #   et remplacer par : build: ./audiobookbay-automated-api
+    build: https://github.com/ekwoodrich/audiobookbay-automated-api.git
+    container_name: audiobook-backend
+    environment:
+      - DOWNLOAD_CLIENT=qbittorrent
+      - DL_SCHEME=http
+      - DL_HOST=audiobook-qbittorrent
+      - DL_PORT=8080
+      - DL_USERNAME=${QBIT_USERNAME}
+      - DL_PASSWORD=${QBIT_PASSWORD}
+      - DL_CATEGORY=audiobooks
+      - SAVE_PATH_BASE=/audiobooks
+      - ABB_HOSTNAME=${ABB_HOSTNAME}
+      - FLASK_PORT=5078
+    ports:
+      - "5078:5078"
+    depends_on:
+      - audiobook-qbittorrent
+    restart: unless-stopped
+
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    container_name: audiobookshelf
+    ports:
+      - "13378:80"
+    volumes:
+      - /volume1/Hiba/audiobooks:/audiobooks
+      - ./audiobookshelf-config:/config
+      - ./audiobookshelf-metadata:/metadata
+    restart: unless-stopped
+
+  audiobook-bot:
+    build: .
+    container_name: audiobook-bot
+    env_file: .env
+    volumes:
+      - /volume1/Hiba/audiobooks:/audiobooks
+      - ./data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - audiobook-qbittorrent
+      - audiobook-backend
+    restart: unless-stopped
