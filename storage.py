@@ -27,3 +27,9 @@ def increment_stats(book_title: str) -> None:
     stats["last_date"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     data["stats"] = stats
     _save(data)
+
+
+def get_stats() -> dict:
+    """Retourne les stats sans les modifier."""
+    data = _load()
+    return data.get("stats", {"total_books": 0, "last_book": "—", "last_date": "—"})

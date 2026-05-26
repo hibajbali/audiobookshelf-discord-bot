@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 
 import discord
 from discord import app_commands
@@ -12,6 +13,13 @@ import storage
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+_DOMAIN_RE = re.compile(r'^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$')
+
+
+# ---------------------------------------------------------------------------
+# Utilitaires d'affichage
+# ---------------------------------------------------------------------------
 
 def _progress_bar(pct: float, width: int = 20) -> str:
     filled = round(pct * width)
@@ -38,6 +46,32 @@ def _fmt_eta(seconds: int) -> str:
     return f"{h}h{m // 60:02d}"
 
 
+def _embed_progress(title: str, pct: float, speed: int, eta: int) -> discord.Embed:
+    embed = discord.Embed(title=f"⬇️ {title}", colour=discord.Colour.blue())
+    embed.add_field(name="Progression", value=_progress_bar(pct), inline=False)
+    embed.add_field(name="Vitesse", value=_fmt_speed(speed), inline=True)
+    embed.add_field(name="ETA", value=_fmt_eta(eta), inline=True)
+    return embed
+
+
+def _embed_success(title: str) -> discord.Embed:
+    return discord.Embed(
+        title=f"✅ {title}",
+        description="Le livre est prêt dans Audiobookshelf.",
+        colour=discord.Colour.green(),
+    )
+
+
+def _embed_error(title: str, reason: str) -> discord.Embed:
+    embed = discord.Embed(title=f"❌ {title}", colour=discord.Colour.red())
+    embed.add_field(name="Erreur", value=str(reason), inline=False)
+    return embed
+
+
+# ---------------------------------------------------------------------------
+# Bot
+# ---------------------------------------------------------------------------
+
 bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
 
@@ -53,19 +87,33 @@ async def on_ready():
 # ---------------------------------------------------------------------------
 
 async def _execute_download(interaction: discord.Interaction, book: dict) -> None:
-    async def edit(msg: str):
-        await interaction.edit_original_response(content=msg, embed=None, view=None)
+    async def edit_embed(embed: discord.Embed):
+        await interaction.edit_original_response(content=None, embed=embed, view=None)
 
     torrent_hash = None
     try:
-        await edit(f"⬇️ Envoi de **{book['title']}** à ABBA...")
+        await interaction.edit_original_response(
+            content=f"⬇️ Envoi de **{book['title']}** à ABBA...",
+            embed=None,
+            view=None,
+        )
+
+        # Capturer les hashes AVANT le download pour éviter la race condition
+        known_hashes = await asyncio.to_thread(qbit_client.get_hashes)
         await asyncio.to_thread(abba_client.download, book["link"], book["title"])
 
-        await edit(f"Téléchargement de **{book['title']}** en cours")
-        torrent_hash = await asyncio.to_thread(qbit_client.find_recent_torrent)
+        await interaction.edit_original_response(
+            content=f"🔍 Détection du torrent pour **{book['title']}**...",
+            embed=None,
+            view=None,
+        )
+        torrent_hash = await asyncio.to_thread(qbit_client.find_new_torrent, known_hashes)
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + config.DOWNLOAD_TIMEOUT
+        last_pct = -1.0
         completed = False
-        deadline = asyncio.get_event_loop().time() + 3600
+
         while True:
             await asyncio.sleep(5)
             info = await asyncio.to_thread(qbit_client.get_torrent_info, torrent_hash)
@@ -77,30 +125,38 @@ async def _execute_download(interaction: discord.Interaction, book: dict) -> Non
             if pct >= 1.0:
                 completed = True
                 break
-            if asyncio.get_event_loop().time() > deadline:
-                raise TimeoutError("Téléchargement dépassé (> 1h)")
-            speed = _fmt_speed(info.get("dlspeed", 0))
-            eta = _fmt_eta(info.get("eta", -1))
-            await edit(
-                f"Téléchargement de **{book['title']}** en cours\n"
-                f"\n{_progress_bar(pct)}\n"
-                f"\n{speed}\n"
-                f"{eta}"
-            )
+            if loop.time() > deadline:
+                raise TimeoutError(f"Téléchargement dépassé (> {config.DOWNLOAD_TIMEOUT // 60} min)")
+            # Éditer seulement si la progression a changé d'au moins 2 %
+            if abs(pct - last_pct) >= 0.02:
+                await edit_embed(_embed_progress(
+                    book["title"], pct,
+                    info.get("dlspeed", 0),
+                    info.get("eta", -1),
+                ))
+                last_pct = pct
 
         if not completed:
             torrent_hash = None
-            await edit(f"Téléchargement de **{book['title']}** annulé.")
+            await interaction.edit_original_response(
+                content=f"Téléchargement de **{book['title']}** annulé.",
+                embed=None,
+                view=None,
+            )
             return
 
         await asyncio.to_thread(qbit_client.delete_torrent, torrent_hash, False)
         torrent_hash = None
         await asyncio.to_thread(storage.increment_stats, book["title"])
-        await edit(f"**{book['title']}** est prêt.")
+        await edit_embed(_embed_success(book["title"]))
 
     except Exception as e:
         logger.exception("Erreur download")
-        await edit(f"❌ Erreur : {e}")
+        await interaction.edit_original_response(
+            content=None,
+            embed=_embed_error(book["title"], e),
+            view=None,
+        )
         if torrent_hash:
             try:
                 await asyncio.to_thread(qbit_client.delete_torrent, torrent_hash, False)
@@ -115,9 +171,10 @@ async def _execute_download(interaction: discord.Interaction, book: dict) -> Non
 class SearchView(discord.ui.View):
     def __init__(self, results: list[dict]):
         super().__init__(timeout=120)
+        self.message: discord.Message | None = None
         options = []
         for i, r in enumerate(results[:25]):
-            parts = [p for p in [r.get("format"), r.get("file_size")] if p]
+            parts = [p for p in [r.get("author"), r.get("format"), r.get("file_size")] if p]
             desc = " · ".join(parts) if parts else None
             options.append(discord.SelectOption(
                 label=r["title"][:100],
@@ -133,6 +190,13 @@ class SearchView(discord.ui.View):
         idx = int(interaction.data["values"][0])
         await interaction.response.defer()
         await _execute_download(interaction, self._results[idx])
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content="⏱️ Recherche expirée. Relance `/search`.", embed=None, view=None)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +217,8 @@ async def cmd_search(interaction: discord.Interaction, titre: str):
             await interaction.edit_original_response(content=f"❌ Aucun résultat pour « {titre} ».")
             return
         view = SearchView(results)
-        await interaction.edit_original_response(content="", view=view)
+        msg = await interaction.edit_original_response(content="", view=view)
+        view.message = msg
     except Exception as e:
         logger.exception("Erreur /search")
         await interaction.edit_original_response(content=f"❌ Erreur : {e}")
@@ -217,6 +282,23 @@ async def cmd_delete(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# /stats
+# ---------------------------------------------------------------------------
+
+@tree.command(
+    name="stats",
+    description="Affiche les statistiques de téléchargement",
+    guild=discord.Object(id=config.DISCORD_GUILD_ID),
+)
+async def cmd_stats(interaction: discord.Interaction):
+    stats = await asyncio.to_thread(storage.get_stats)
+    await interaction.response.send_message(
+        f"📚 **{stats['total_books']}** livre(s) téléchargé(s)\n"
+        f"📖 Dernier : **{stats['last_book']}** ({stats['last_date']})"
+    )
+
+
+# ---------------------------------------------------------------------------
 # /domaine
 # ---------------------------------------------------------------------------
 
@@ -227,10 +309,15 @@ async def cmd_delete(interaction: discord.Interaction):
 )
 @app_commands.describe(domaine="Nouveau domaine (ex: audiobookbay.lu)")
 async def cmd_domaine(interaction: discord.Interaction, domaine: str):
+    if not _DOMAIN_RE.match(domaine):
+        await interaction.response.send_message(
+            f"❌ Domaine invalide : `{domaine}` — exemple : `audiobookbay.lu`"
+        )
+        return
     await interaction.response.send_message(f"Mise à jour du domaine vers **{domaine}**...")
     try:
         await asyncio.to_thread(docker_utils.update_abba_hostname, domaine)
-        await interaction.edit_original_response(content=f"Domaine mis à jour : **{domaine}**")
+        await interaction.edit_original_response(content=f"✅ Domaine mis à jour : **{domaine}**")
     except Exception as e:
         logger.exception("Erreur /domaine")
         await interaction.edit_original_response(content=f"❌ Erreur : {e}")

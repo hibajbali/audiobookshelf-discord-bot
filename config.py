@@ -13,3 +13,4 @@ QBIT_USERNAME: str = os.getenv("QBIT_USERNAME", "admin")
 QBIT_PASSWORD: str = os.getenv("QBIT_PASSWORD", "adminadmin")
 
 AUDIOBOOKS_PATH: str = os.getenv("AUDIOBOOKS_PATH", "/audiobooks")
+DOWNLOAD_TIMEOUT: int = int(os.getenv("DOWNLOAD_TIMEOUT", 3600))

@@ -10,8 +10,19 @@ logger = logging.getLogger(__name__)
 AUDIO_EXTENSIONS = {".mp3", ".m4b", ".m4a", ".flac"}
 ABBA_CATEGORY = "audiobooks"
 
+# Session persistante — recréée si le cookie expire
+_session: requests.Session | None = None
 
-def login() -> requests.Session:
+
+def _get_session() -> requests.Session:
+    """Retourne la session authentifiée, en reloggant si nécessaire."""
+    global _session
+    if _session is None:
+        _session = _login()
+    return _session
+
+
+def _login() -> requests.Session:
     session = requests.Session()
     resp = session.post(
         f"{config.QBIT_URL}/api/v2/auth/login",
@@ -23,31 +34,46 @@ def login() -> requests.Session:
         raise RuntimeError(f"qBittorrent login failed: HTTP {resp.status_code} {resp.text!r}")
     if resp.status_code == 200 and "Fails" in resp.text:
         raise RuntimeError("qBittorrent login failed: mauvais identifiants")
+    logger.info("qBittorrent session créée")
     return session
 
 
 def _authed(method: str, path: str, **kwargs):
-    session = login()
-    resp = session.request(method, f"{config.QBIT_URL}{path}", **kwargs)
-    resp.raise_for_status()
-    return resp
+    """Exécute une requête authentifiée, relogin automatiquement si cookie expiré."""
+    global _session
+    for attempt in range(2):
+        session = _get_session()
+        resp = session.request(method, f"{config.QBIT_URL}{path}", **kwargs)
+        if resp.status_code in (401, 403) and attempt == 0:
+            logger.warning("Session qBittorrent expirée, reconnexion...")
+            _session = None
+            continue
+        resp.raise_for_status()
+        return resp
+    raise RuntimeError("Impossible de s'authentifier à qBittorrent")
 
 
-def find_recent_torrent(category: str = ABBA_CATEGORY, max_wait: int = 15) -> str:
-    """Poll qBittorrent until a torrent appears in the category; return its hash."""
+def get_hashes(category: str = ABBA_CATEGORY) -> set[str]:
+    """Retourne les hashes actuels des torrents dans la catégorie."""
+    resp = _authed(
+        "GET",
+        "/api/v2/torrents/info",
+        params={"category": category},
+        timeout=10,
+    )
+    return {t["hash"] for t in resp.json()}
+
+
+def find_new_torrent(known_hashes: set[str], category: str = ABBA_CATEGORY, max_wait: int = 15) -> str:
+    """Poll qBittorrent jusqu'à trouver un hash absent de known_hashes ; retourne ce hash."""
     deadline = time.time() + max_wait
     while time.time() < deadline:
-        resp = _authed(
-            "GET",
-            "/api/v2/torrents/info",
-            params={"category": category, "sort": "added_on", "reverse": "true", "limit": 1},
-            timeout=10,
-        )
-        torrents = resp.json()
-        if torrents:
-            return torrents[0]["hash"]
+        current = get_hashes(category)
+        new = current - known_hashes
+        if new:
+            return next(iter(new))
         time.sleep(2)
-    raise RuntimeError(f"Aucun torrent trouvé dans la catégorie '{category}' après {max_wait}s")
+    raise RuntimeError(f"Aucun nouveau torrent trouvé dans la catégorie '{category}' après {max_wait}s")
 
 
 def get_torrents() -> list[dict]:
@@ -61,34 +87,6 @@ def get_torrent_info(torrent_hash: str) -> dict | None:
     resp = _authed("GET", "/api/v2/torrents/info", params={"hashes": torrent_hash}, timeout=10)
     torrents = resp.json()
     return torrents[0] if torrents else None
-
-
-def get_progress(torrent_hash: str) -> float:
-    info = get_torrent_info(torrent_hash)
-    return info["progress"] if info else -1.0
-
-
-def wait_for_completion(
-    torrent_hash: str,
-    poll_interval: int = 10,
-    timeout: int = 3600,
-) -> list[str]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        progress = get_progress(torrent_hash)
-        if progress >= 1.0:
-            break
-        time.sleep(poll_interval)
-    else:
-        raise TimeoutError(f"Téléchargement dépassé ({timeout}s) pour {torrent_hash}")
-
-    resp = _authed("GET", "/api/v2/torrents/files", params={"hash": torrent_hash}, timeout=10)
-    files = resp.json()
-    return [
-        f["name"]
-        for f in files
-        if any(f["name"].lower().endswith(ext) for ext in AUDIO_EXTENSIONS)
-    ]
 
 
 def delete_torrent(torrent_hash: str, delete_files: bool = False) -> None:

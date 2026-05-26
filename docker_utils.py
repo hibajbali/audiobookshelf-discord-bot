@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 
 import docker
@@ -6,10 +7,13 @@ import docker
 logger = logging.getLogger(__name__)
 
 ABBA_CONTAINER = "audiobook-backend"
+_DOMAIN_RE = re.compile(r'^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$')
 
 
 def update_abba_hostname(hostname: str) -> None:
     """Recreate the ABBA container with a new ABB_HOSTNAME env var."""
+    if not _DOMAIN_RE.match(hostname):
+        raise ValueError(f"Domaine invalide : {hostname!r} (exemple valide : audiobookbay.lu)")
     client = docker.from_env()
     c = client.containers.get(ABBA_CONTAINER)
     attrs = c.attrs
